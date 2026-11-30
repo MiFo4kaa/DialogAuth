@@ -16,7 +16,6 @@ import io.papermc.paper.registry.data.dialog.input.DialogInput;
 import io.papermc.paper.registry.data.dialog.type.DialogType;
 import net.kyori.adventure.audience.Audience;
 import net.kyori.adventure.key.Key;
-import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import org.bukkit.event.EventHandler;
@@ -34,6 +33,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 
@@ -42,8 +42,7 @@ public class AuthManager implements Listener {
     private static final int BCRYPT_MAX_BYTES = 72;
 
     private final DialogAuth plugin;
-    private final Map<UUID, CompletableFuture<AuthResult>> awaiting = new ConcurrentHashMap<>();
-    private final Map<UUID, String> loginIps = new ConcurrentHashMap<>();
+    private final Map<UUID, PendingSession> awaiting = new ConcurrentHashMap<>();
 
     private volatile Cache<String, AtomicInteger> failedAttempts;
     private volatile Cache<String, Long> bannedIps;
@@ -60,7 +59,25 @@ public class AuthManager implements Listener {
         reload();
     }
 
-    private enum AuthResult { SUCCESS, CANCEL, WRONG_PASSWORD, MISMATCH, TIMEOUT, TOO_SHORT, TOO_LONG, DB_ERROR, DISCONNECTED }
+    private enum AuthResult { SUCCESS, TIMEOUT, IP_BANNED, DB_ERROR, DISCONNECTED }
+
+    private static final class PendingSession {
+        final PlayerConfigurationConnection connection;
+        final boolean isRegister;
+        final String ip;
+        final String domain;
+        final long deadlineMillis;
+        final CompletableFuture<AuthResult> terminalFuture = new CompletableFuture<>();
+        final AtomicBoolean processing = new AtomicBoolean(false);
+
+        PendingSession(PlayerConfigurationConnection connection, boolean isRegister, String ip, String domain, long deadlineMillis) {
+            this.connection = connection;
+            this.isRegister = isRegister;
+            this.ip = ip;
+            this.domain = domain;
+            this.deadlineMillis = deadlineMillis;
+        }
+    }
 
     public void reload() {
         rebuildCaches();
@@ -80,31 +97,36 @@ public class AuthManager implements Listener {
     }
 
     public void rebuildDialogs() {
-        int timeoutSeconds = plugin.getConfig().getInt("session.timeout_seconds", 60);
-        String timeoutStr = String.valueOf(timeoutSeconds);
+        long timeoutSeconds = plugin.getConfig().getLong("session.timeout_seconds", 60);
+        this.cachedLoginDialog = buildAuthDialog(false, null, timeoutSeconds);
+        this.cachedRegisterDialog = buildAuthDialog(true, null, timeoutSeconds);
+    }
 
-        // login dialog
-        String loginTitle = cfg("messages.login_title", "<bold><gradient:#7b2cbf:#9d4edd>Login</gradient></bold>");
-        String loginBody = cfg("messages.login_body", "Welcome back! Please enter your password to join the server.")
-                .replace("{timeout}", timeoutStr);
+    private Dialog buildAuthDialog(boolean isRegister, String errorMessage, long remainingSeconds) {
+        String timeoutStr = String.valueOf(Math.max(1, remainingSeconds));
         String passLabel = cfg("messages.pass_label", "Password");
-        String loginBtnLabel = cfg("messages.loginbutton_label", "Login");
-        int loginBtnWidth = plugin.getConfig().getInt("messages.loginbutton_width", 200);
 
-        List<DialogBody> loginBodies = buildBodies(loginBody, timeoutStr);
-        this.cachedLoginDialog = Dialog.create(builder -> builder.empty()
-                .base(DialogBase.builder(mm.deserialize(loginTitle))
-                        .canCloseWithEscape(false)
-                        .body(loginBodies)
-                        .inputs(List.of(DialogInput.text("password", mm.deserialize(passLabel).colorIfAbsent(NamedTextColor.GRAY))
-                                .maxLength(64).width(200).build()))
-                        .build())
-                .type(DialogType.multiAction(List.of(
-                        ActionButton.create(mm.deserialize(loginBtnLabel), null, loginBtnWidth, DialogAction.customClick(LOGIN_KEY, null))
-                )).build())
-        );
+        if (!isRegister) {
+            String loginTitle = cfg("messages.login_title", "<bold><gradient:#7b2cbf:#9d4edd>Login</gradient></bold>");
+            String loginBody = cfg("messages.login_body", "Welcome back! Please enter your password to join the server.")
+                    .replace("{timeout}", timeoutStr);
+            String loginBtnLabel = cfg("messages.loginbutton_label", "Login");
+            int loginBtnWidth = plugin.getConfig().getInt("messages.loginbutton_width", 200);
 
-        // register dialog
+            return Dialog.create(builder -> builder.empty()
+                    .base(DialogBase.builder(mm.deserialize(loginTitle))
+                            .canCloseWithEscape(false)
+                            .afterAction(DialogBase.DialogAfterAction.WAIT_FOR_RESPONSE)
+                            .body(buildBodies(loginBody, errorMessage, timeoutStr))
+                            .inputs(List.of(DialogInput.text("password", mm.deserialize(passLabel).colorIfAbsent(NamedTextColor.GRAY))
+                                    .maxLength(64).width(200).build()))
+                            .build())
+                    .type(DialogType.multiAction(List.of(
+                            ActionButton.create(mm.deserialize(loginBtnLabel), null, loginBtnWidth, DialogAction.customClick(LOGIN_KEY, null))
+                    )).build())
+            );
+        }
+
         String regTitle = cfg("messages.register_title", "<bold><gradient:#06d6a0:#118ab2>Registration</gradient></bold>");
         String regBody = cfg("messages.register_body", "Welcome! Create a strong password to protect your account.")
                 .replace("{timeout}", timeoutStr);
@@ -112,11 +134,11 @@ public class AuthManager implements Listener {
         String regBtnLabel = cfg("messages.registerbutton_label", "Register");
         int regBtnWidth = plugin.getConfig().getInt("messages.registerbutton_width", 200);
 
-        List<DialogBody> regBodies = buildBodies(regBody, timeoutStr);
-        this.cachedRegisterDialog = Dialog.create(builder -> builder.empty()
+        return Dialog.create(builder -> builder.empty()
                 .base(DialogBase.builder(mm.deserialize(regTitle))
                         .canCloseWithEscape(false)
-                        .body(regBodies)
+                        .afterAction(DialogBase.DialogAfterAction.WAIT_FOR_RESPONSE)
+                        .body(buildBodies(regBody, errorMessage, timeoutStr))
                         .inputs(List.of(
                                 DialogInput.text("password", mm.deserialize(passLabel).colorIfAbsent(NamedTextColor.GRAY)).maxLength(64).width(200).build(),
                                 DialogInput.text("password_confirm", mm.deserialize(confirmPassLabel).colorIfAbsent(NamedTextColor.GRAY)).maxLength(64).width(200).build()
@@ -127,12 +149,15 @@ public class AuthManager implements Listener {
         );
     }
 
-    private List<DialogBody> buildBodies(String bodyText, String timeoutStr) {
+    private List<DialogBody> buildBodies(String bodyText, String errorMessage, String timeoutStr) {
         List<DialogBody> bodies = new ArrayList<>();
         bodies.add(DialogBody.plainMessage(mm.deserialize(bodyText)));
         String timerLine = plugin.getConfig().getString("messages.timer_line", "");
         if (timerLine != null && !timerLine.isEmpty()) {
             bodies.add(DialogBody.plainMessage(mm.deserialize(timerLine.replace("{timeout}", timeoutStr))));
+        }
+        if (errorMessage != null && !errorMessage.isEmpty()) {
+            bodies.add(DialogBody.plainMessage(mm.deserialize(errorMessage)));
         }
         return bodies;
     }
@@ -166,7 +191,6 @@ public class AuthManager implements Listener {
         if (ip == null) {
             ip = ((InetSocketAddress) connection.getAddress()).getAddress().getHostAddress();
         }
-        loginIps.put(uuid, ip);
 
         InetSocketAddress virtualHost = connection.getVirtualHost();
         String domain = (virtualHost != null) ? virtualHost.getHostString().toLowerCase(Locale.ROOT) : "";
@@ -175,7 +199,6 @@ public class AuthManager implements Listener {
         boolean bansEnabledForDomain = !isDomainMatched(domain, noBanDomains);
 
         if (bansEnabledForDomain && isIpBanned(ip)) {
-            loginIps.remove(uuid);
             connection.disconnect(mm.deserialize(cfg("messages.ip_banned", "<red>Your IP is temporarily banned.")));
             return;
         }
@@ -185,14 +208,12 @@ public class AuthManager implements Listener {
             data = plugin.getDb().getPlayerData(username).join();
         } catch (Exception e) {
             plugin.getLogger().log(Level.SEVERE, "Failed to load player data during configure for " + username, e);
-            loginIps.remove(uuid);
             connection.disconnect(mm.deserialize(cfg("messages.database_error", "<red>Internal database error. Please try again later.")));
             return;
         }
 
         if (data != null) {
             if (data.isPremium()) {
-                loginIps.remove(uuid);
                 return;
             }
 
@@ -203,42 +224,41 @@ public class AuthManager implements Listener {
                 long diff = System.currentTimeMillis() - data.lastLogin().getTime();
                 if (diff < TimeUnit.MINUTES.toMillis(plugin.getConfig().getLong("session.duration_minutes", 60))) {
                     plugin.getDb().updateSession(data.uuid(), ip, new Timestamp(System.currentTimeMillis()));
-                    loginIps.remove(uuid);
                     return;
                 }
             }
 
-            handleDialogSession(connection, cachedLoginDialog, ip, domain);
+            handleDialogSession(connection, false, ip, domain);
         } else {
-            handleDialogSession(connection, cachedRegisterDialog, ip, domain);
+            handleDialogSession(connection, true, ip, domain);
         }
     }
 
     @EventHandler
     public void onConnectionClose(PlayerConnectionCloseEvent event) {
         UUID uuid = event.getPlayerUniqueId();
-        CompletableFuture<AuthResult> future = awaiting.remove(uuid);
-        loginIps.remove(uuid);
-        if (future != null && !future.isDone()) {
-            future.complete(AuthResult.DISCONNECTED);
+        PendingSession session = awaiting.remove(uuid);
+        if (session != null && !session.terminalFuture.isDone()) {
+            session.terminalFuture.complete(AuthResult.DISCONNECTED);
         }
     }
 
-    private void handleDialogSession(PlayerConfigurationConnection connection, Dialog dialog, String ip, String domain) {
+    private void handleDialogSession(PlayerConfigurationConnection connection, boolean isRegister, String ip, String domain) {
         Audience audience = connection.getAudience();
         UUID uuid = connection.getProfile().getId();
 
-        CompletableFuture<AuthResult> future = new CompletableFuture<>();
-        awaiting.put(uuid, future);
-
         int timeoutSeconds = plugin.getConfig().getInt("session.timeout_seconds", 60);
-        future.completeOnTimeout(AuthResult.TIMEOUT, timeoutSeconds, TimeUnit.SECONDS);
+        long deadline = System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(timeoutSeconds);
 
-        audience.showDialog(dialog);
+        PendingSession session = new PendingSession(connection, isRegister, ip, domain, deadline);
+        awaiting.put(uuid, session);
 
-        AuthResult result = future.join();
+        session.terminalFuture.completeOnTimeout(AuthResult.TIMEOUT, timeoutSeconds, TimeUnit.SECONDS);
+        audience.showDialog(isRegister ? cachedRegisterDialog : cachedLoginDialog);
+
+        // stays blocked here keeping player in configuration state across retries
+        AuthResult result = session.terminalFuture.join();
         awaiting.remove(uuid);
-        loginIps.remove(uuid);
 
         if (result == AuthResult.DISCONNECTED) {
             return;
@@ -249,22 +269,24 @@ public class AuthManager implements Listener {
         switch (result) {
             case SUCCESS -> failedAttempts.invalidate(ip);
             case TIMEOUT -> connection.disconnect(mm.deserialize(cfg("messages.timeout", "<red>Authentication timed out!")));
-            case CANCEL -> connection.disconnect(mm.deserialize(cfg("messages.missing_password", "<red>You didn't fill in all password fields.")));
-            case MISMATCH -> connection.disconnect(mm.deserialize(cfg("messages.mismatch_password", "<red>Passwords do not match!")));
-            case TOO_SHORT -> {
-                int minLength = plugin.getConfig().getInt("security.min_length", 6);
-                String shortMsg = cfg("messages.password_too_short", "<red>Password is too short! Minimum length: <yellow>{min}</yellow> characters.")
-                        .replace("{min}", String.valueOf(minLength));
-                connection.disconnect(mm.deserialize(shortMsg));
-            }
-            case TOO_LONG -> connection.disconnect(mm.deserialize(cfg("messages.password_too_long", "<red>Password is too long! Maximum length is 72 bytes.")));
+            case IP_BANNED -> connection.disconnect(mm.deserialize(cfg("messages.ip_banned", "<red>Your IP is temporarily banned.")));
             case DB_ERROR -> connection.disconnect(mm.deserialize(cfg("messages.database_error", "<red>Internal database error. Please try again later.")));
-            case WRONG_PASSWORD -> {
-                handleFailedAttempt(ip, domain);
-                connection.disconnect(mm.deserialize(cfg("messages.wrong_password", "<red>Incorrect password!")));
-            }
             case DISCONNECTED -> {}
         }
+    }
+
+    private void retryWithError(PendingSession session, String errorMessage) {
+        if (session.terminalFuture.isDone()) {
+            return;
+        }
+        long remainingSeconds = TimeUnit.MILLISECONDS.toSeconds(session.deadlineMillis - System.currentTimeMillis());
+        if (remainingSeconds <= 0) {
+            session.terminalFuture.complete(AuthResult.TIMEOUT);
+            return;
+        }
+        Dialog retryDialog = buildAuthDialog(session.isRegister, errorMessage, remainingSeconds);
+        session.connection.getAudience().showDialog(retryDialog);
+        session.processing.set(false);
     }
 
     @EventHandler
@@ -276,24 +298,24 @@ public class AuthManager implements Listener {
 
         UUID uuid = cfg.getProfile().getId();
         String username = cfg.getProfile().getName();
-        String ip = loginIps.getOrDefault(uuid, ((InetSocketAddress) cfg.getAddress()).getAddress().getHostAddress());
 
-        CompletableFuture<AuthResult> future = awaiting.get(uuid);
-        if (future == null || future.isDone()) return;
+        PendingSession session = awaiting.get(uuid);
+        if (session == null || session.terminalFuture.isDone()) return;
+        if (!session.processing.compareAndSet(false, true)) return;
 
         DialogResponseView view = event.getDialogResponseView();
         if (view == null) {
-            future.complete(AuthResult.CANCEL);
+            retryWithError(session, cfg("messages.missing_password", "<red>You didn't fill in all password fields."));
             return;
         }
 
         String password = view.getText("password");
         if (password == null || password.isEmpty()) {
-            future.complete(AuthResult.CANCEL);
+            retryWithError(session, cfg("messages.missing_password", "<red>You didn't fill in all password fields."));
             return;
         }
         if (password.length() > 64 || password.getBytes(StandardCharsets.UTF_8).length > BCRYPT_MAX_BYTES) {
-            future.complete(AuthResult.TOO_LONG);
+            retryWithError(session, cfg("messages.password_too_long", "<red>Password is too long! Maximum length is 72 bytes."));
             return;
         }
 
@@ -302,55 +324,69 @@ public class AuthManager implements Listener {
 
         if (id.equals(REGISTER_KEY)) {
             if (password.length() < minLength) {
-                future.complete(AuthResult.TOO_SHORT);
+                String shortMsg = cfg("messages.password_too_short", "<red>Password is too short! Minimum length: <yellow>{min}</yellow> characters.")
+                        .replace("{min}", String.valueOf(minLength));
+                retryWithError(session, shortMsg);
                 return;
             }
 
             String passwordConfirm = view.getText("password_confirm");
             if (passwordConfirm == null || !password.equals(passwordConfirm)) {
-                future.complete(AuthResult.MISMATCH);
+                retryWithError(session, cfg("messages.mismatch_password", "<red>Passwords do not match! Please try again."));
                 return;
             }
 
             CompletableFuture.supplyAsync(() -> BCrypt.hashpw(password, BCrypt.gensalt(rounds)), plugin.getAsyncExecutor())
                     .thenCompose(hash -> {
                         DatabaseManager.PlayerData newData = new DatabaseManager.PlayerData(
-                                uuid.toString(), username, hash, ip,
+                                uuid.toString(), username, hash, session.ip,
                                 new Timestamp(System.currentTimeMillis()), false);
                         return plugin.getDb().savePlayer(newData);
                     })
                     .whenComplete((v, ex) -> {
                         if (ex != null) {
                             plugin.getLogger().log(Level.SEVERE, "Error during registration for " + username, ex);
-                            future.complete(AuthResult.DB_ERROR);
+                            session.terminalFuture.complete(AuthResult.DB_ERROR);
                         } else {
-                            future.complete(AuthResult.SUCCESS);
+                            session.terminalFuture.complete(AuthResult.SUCCESS);
                         }
                     });
         } else if (id.equals(LOGIN_KEY)) {
             plugin.getDb().getPlayerData(username)
                     .thenComposeAsync(data -> {
                         if (data == null || data.passwordHash() == null || !BCrypt.checkpw(password, data.passwordHash())) {
-                            return CompletableFuture.completedFuture(AuthResult.WRONG_PASSWORD);
+                            return CompletableFuture.completedFuture(false);
                         }
-                        return plugin.getDb().updateSession(data.uuid(), ip, new Timestamp(System.currentTimeMillis()))
-                                .thenApply(v -> AuthResult.SUCCESS);
+                        return plugin.getDb().updateSession(data.uuid(), session.ip, new Timestamp(System.currentTimeMillis()))
+                                .thenApply(v -> true);
                     }, plugin.getAsyncExecutor())
-                    .whenComplete((res, ex) -> {
+                    .whenComplete((success, ex) -> {
                         if (ex != null) {
                             plugin.getLogger().log(Level.SEVERE, "Error during login for " + username, ex);
-                            future.complete(AuthResult.DB_ERROR);
+                            session.terminalFuture.complete(AuthResult.DB_ERROR);
+                        } else if (Boolean.TRUE.equals(success)) {
+                            session.terminalFuture.complete(AuthResult.SUCCESS);
                         } else {
-                            future.complete(res);
+                            int remaining = handleFailedAttempt(session.ip, session.domain);
+                            if (remaining == 0) {
+                                session.terminalFuture.complete(AuthResult.IP_BANNED);
+                            } else if (remaining > 0) {
+                                String msg = cfg("messages.wrong_password_attempts", "<red>Incorrect password! Attempts left: <yellow>{attempts}</yellow>")
+                                        .replace("{attempts}", String.valueOf(remaining));
+                                retryWithError(session, msg);
+                            } else {
+                                retryWithError(session, cfg("messages.wrong_password", "<red>Incorrect password!"));
+                            }
                         }
                     });
         }
     }
 
-    private void handleFailedAttempt(String ip, String domain) {
+    // returns remaining attempts (>0), 0 if banned now, or -1 if bans disabled for domain
+    private int handleFailedAttempt(String ip, String domain) {
         List<String> noBanDomains = plugin.getConfig().getStringList("security.no_ban_domains");
         if (isDomainMatched(domain, noBanDomains)) {
-            return;
+            return -1;
         }
 
         int maxAttempts = plugin.getConfig().getInt("security.max_attempts", 3);
@@ -361,9 +397,12 @@ public class AuthManager implements Listener {
             if (attempts >= maxAttempts) {
                 bannedIps.put(ip, System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(banMinutes));
                 failedAttempts.invalidate(ip);
+                return 0;
             }
+            return maxAttempts - attempts;
         } catch (Exception e) {
             plugin.getLogger().log(Level.WARNING, "Failed to record brute-force attempt for " + ip, e);
+            return -1;
         }
     }
 

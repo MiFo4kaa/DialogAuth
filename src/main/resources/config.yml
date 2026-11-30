@@ -108,6 +108,7 @@ messages:
   missing_password: "<red>You didn't fill in all password fields. Operation cancelled."
   mismatch_password: "<red>Passwords do not match! Please try again."
   wrong_password: "<red>Incorrect password!"
+  wrong_password_attempts: "<red>Incorrect password! Attempts left: <yellow>{attempts}</yellow>"
   password_too_short: "<red>Password is too short! Minimum length: <yellow>{min}</yellow> characters."
   password_too_long: "<red>Password is too long! Maximum length is 72 bytes."
   database_error: "<red>Internal database error. Please try again later."
