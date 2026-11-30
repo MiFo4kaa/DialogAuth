@@ -32,6 +32,11 @@
               <goal>shade</goal>
             </goals>
             <configuration>
+              <artifactSet>
+                <excludes>
+                  <exclude>org.slf4j:*</exclude>
+                </excludes>
+              </artifactSet>
               <relocations>
                 <relocation>
                   <pattern>org.mindrot.jbcrypt</pattern>
@@ -40,18 +45,6 @@
                 <relocation>
                   <pattern>com.zaxxer.hikari</pattern>
                   <shadedPattern>fun.vespera.dialogAuth.libs.hikari</shadedPattern>
-                </relocation>
-                <relocation>
-                  <pattern>org.postgresql</pattern>
-                  <shadedPattern>fun.vespera.dialogAuth.libs.postgresql</shadedPattern>
-                </relocation>
-                <relocation>
-                  <pattern>org.h2</pattern>
-                  <shadedPattern>fun.vespera.dialogAuth.libs.h2</shadedPattern>
-                </relocation>
-                <relocation>
-                  <pattern>com.mysql</pattern>
-                  <shadedPattern>fun.vespera.dialogAuth.libs.mysql</shadedPattern>
                 </relocation>
               </relocations>
               <transformers>
