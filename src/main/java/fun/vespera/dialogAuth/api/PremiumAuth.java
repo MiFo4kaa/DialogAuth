@@ -8,128 +8,143 @@ import fun.vespera.dialogAuth.DialogAuth;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.logging.Level;
 
 public class PremiumAuth {
     private final DialogAuth plugin;
     private HttpServer server;
-    private final String token;
+    private volatile String token;
 
     public PremiumAuth(DialogAuth plugin, String token) {
         this.plugin = plugin;
-        this.token = token;
+        this.token = token == null ? "" : token;
     }
 
-    // method for API auth
+    public void setToken(String token) {
+        this.token = token == null ? "" : token;
+    }
+
+    // constant-time API token check
     private boolean isAuthorized(HttpExchange exchange) {
         String authHeader = exchange.getRequestHeaders().getFirst("Authorization");
-        return authHeader != null && authHeader.equals("Bearer " + token);
+        String expected = "Bearer " + this.token;
+        if (authHeader == null || this.token.isEmpty()) {
+            return false;
+        }
+        return MessageDigest.isEqual(
+                authHeader.getBytes(StandardCharsets.UTF_8),
+                expected.getBytes(StandardCharsets.UTF_8)
+        );
     }
 
     private void sendResponse(HttpExchange exchange, int statusCode, String response) throws IOException {
-        exchange.sendResponseHeaders(statusCode, response.length());
+        byte[] bytes = response.getBytes(StandardCharsets.UTF_8);
+        exchange.sendResponseHeaders(statusCode, bytes.length);
         try (OutputStream os = exchange.getResponseBody()) {
-            os.write(response.getBytes(StandardCharsets.UTF_8));
+            os.write(bytes);
         }
     }
 
-    public void start(String hostname,int port) {
+    private Map<String, String> parseParams(String raw) {
+        Map<String, String> map = new HashMap<>();
+        if (raw == null || raw.isEmpty()) {
+            return map;
+        }
+        for (String pair : raw.split("&")) {
+            int idx = pair.indexOf('=');
+            if (idx > 0) {
+                String key = URLDecoder.decode(pair.substring(0, idx), StandardCharsets.UTF_8);
+                String val = URLDecoder.decode(pair.substring(idx + 1), StandardCharsets.UTF_8);
+                map.put(key, val);
+            }
+        }
+        return map;
+    }
+
+    public void start(String hostname, int port) {
         try {
             server = HttpServer.create(new InetSocketAddress(hostname, port), 0);
 
-            // 1-st endpoint, getting premium status
+            // getting premium status
             server.createContext("/api/isPremium", exchange -> {
-                // API-auth check
                 if (!isAuthorized(exchange)) {
                     sendResponse(exchange, 401, "unauthorized");
                     return;
                 }
 
-                // false response by default(for security)
-                String query = exchange.getRequestURI().getQuery();
-                String response = "false";
-                String username = null;
-                String ip = null;
+                Map<String, String> params = parseParams(exchange.getRequestURI().getRawQuery());
+                String username = params.get("username");
+                String ip = params.get("ip");
 
-                if (query != null && query.startsWith("username=")) {
-                    // get API params
-                    String[] params = query.split("&");
-
-                    // spliting params to ip & nickname
-                    for (String param : params) {
-                        if (param.startsWith("username=")) username = param.substring(9);
-                        if (param.startsWith("ip=")) ip = param.substring(3);
-                    }
-
-                    if (username != null) {
-                        // adding players ip to cache
-                        if (ip != null) {
-                            plugin.addPendingIp(username, ip);
-                        }
-                        // checkin isPremium in db
-                        DatabaseManager.PlayerData data = plugin.getDb().getPlayerData(username).join();
-                        if (data != null && data.isPremium()) {
-                            // changing response to true
-                            response = "true";
-                        }
-                    }
+                if (username == null || username.isEmpty()) {
+                    sendResponse(exchange, 400, "bad_request");
+                    return;
                 }
-                // sending http code: 200 (success)
-                sendResponse(exchange, 200, response);
+
+                try {
+                    DatabaseManager.PlayerData data = plugin.getDb().getPlayerData(username).join();
+                    if (ip != null && !ip.isEmpty()) {
+                        plugin.addPendingIp(username, ip);
+                    }
+                    if (data != null && data.isPremium()) {
+                        exchange.getResponseHeaders().set("X-Canonical-Username", data.username());
+                        sendResponse(exchange, 200, "true");
+                    } else {
+                        sendResponse(exchange, 200, "false");
+                    }
+                } catch (Exception e) {
+                    plugin.getLogger().log(Level.SEVERE, "API /isPremium failed for " + username, e);
+                    sendResponse(exchange, 500, "internal_error");
+                }
             });
 
-
+            // updating premium status
             server.createContext("/api/setPremium", exchange -> {
-                // API-auth check
                 if (!isAuthorized(exchange)) {
                     sendResponse(exchange, 401, "unauthorized");
                     return;
                 }
 
-                // now using POST method for this endpoint
                 if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
                     sendResponse(exchange, 405, "method_not_allowed");
                     return;
                 }
 
-                // reading POST body
                 String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-                String response = "error";
-                int statusCode = 400;
+                Map<String, String> params = parseParams(body);
+                String username = params.get("username");
+                String statusStr = params.get("status");
 
-                // error response by default(for security)
-                String[] params = body.split("&");
-                String username = null;
-                boolean status = false;
-
-                // parsing query parameters
-                for (String param : params) {
-                    if (param.startsWith("username=")) username = param.substring(9);
-                    if (param.startsWith("status=")) status = Boolean.parseBoolean(param.substring(7));
+                if (username == null || username.isEmpty() || statusStr == null) {
+                    sendResponse(exchange, 400, "error");
+                    return;
                 }
 
-                if (username != null) {
+                boolean status = Boolean.parseBoolean(statusStr);
+                try {
                     DatabaseManager.PlayerData data = plugin.getDb().getPlayerData(username).join();
                     if (data != null) {
-                        // updating table with isPremium=true status
                         DatabaseManager.PlayerData newData = new DatabaseManager.PlayerData(
                                 data.uuid(), data.username(), data.passwordHash(),
                                 data.lastIp(), data.lastLogin(), status
                         );
                         plugin.getDb().savePlayer(newData).join();
-                        // changing response to success
-                        response = "success";
-                        statusCode = 200;
+                        sendResponse(exchange, 200, "success");
                     } else {
-                        // if player not found, changing to player not found
-                        response = "player_not_found";
-                        statusCode = 404;
+                        sendResponse(exchange, 404, "player_not_found");
                     }
+                } catch (Exception e) {
+                    plugin.getLogger().log(Level.SEVERE, "API /setPremium failed for " + username, e);
+                    sendResponse(exchange, 500, "internal_error");
                 }
-                sendResponse(exchange, statusCode, response);
             });
 
-            server.setExecutor(plugin.getAsyncExecutor());
+            server.setExecutor(plugin.getHttpExecutor());
             server.start();
             plugin.getLogger().info("API enabled on port: " + port);
 
