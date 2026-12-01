@@ -51,6 +51,9 @@ security:
   # Maximum number of failed attempts before IP ban
   max_attempts: 3
 
+  # Also count invalid registration attempts (mismatch, too short/long, empty) toward max_attempts
+  ban_on_register_fail: true
+
   # Duration of temporary IP ban (in minutes)
   ban_minutes: 15
 
@@ -66,7 +69,8 @@ messages:
   register_title: "<bold><gradient:#06d6a0:#118ab2>Registration</gradient></bold>"
   register_body: "Welcome! Create a strong password to protect your account."
 
-  # Timer line shown in login and registration dialogs (leave empty to hide)
+  # Placeholders {timeout} or {time} can be used in login_body, register_body, and timer_line.
+  # Timer line shown in login and registration dialogs (set to "" to hide)
   timer_line: "<gray>Time remaining: <yellow>{timeout}s</yellow>"
 
   # Labels and buttons for Dialog Windows
@@ -109,6 +113,7 @@ messages:
   mismatch_password: "<red>Passwords do not match! Please try again."
   wrong_password: "<red>Incorrect password!"
   wrong_password_attempts: "<red>Incorrect password! Attempts left: <yellow>{attempts}</yellow>"
+  register_attempts_left: "<gray>Attempts left: <yellow>{attempts}</yellow>"
   password_too_short: "<red>Password is too short! Minimum length: <yellow>{min}</yellow> characters."
   password_too_long: "<red>Password is too long! Maximum length is 72 bytes."
   database_error: "<red>Internal database error. Please try again later."

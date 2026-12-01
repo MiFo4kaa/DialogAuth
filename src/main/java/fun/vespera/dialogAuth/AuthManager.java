@@ -102,21 +102,27 @@ public class AuthManager implements Listener {
         this.cachedRegisterDialog = buildAuthDialog(true, null, timeoutSeconds);
     }
 
+    private String applyTimeoutPlaceholders(String text, String timeoutStr) {
+        return text.replace("{timeout}", timeoutStr).replace("{time}", timeoutStr);
+    }
+
     private Dialog buildAuthDialog(boolean isRegister, String errorMessage, long remainingSeconds) {
         String timeoutStr = String.valueOf(Math.max(1, remainingSeconds));
         String passLabel = cfg("messages.pass_label", "Password");
 
         if (!isRegister) {
             String loginTitle = cfg("messages.login_title", "<bold><gradient:#7b2cbf:#9d4edd>Login</gradient></bold>");
-            String loginBody = cfg("messages.login_body", "Welcome back! Please enter your password to join the server.")
-                    .replace("{timeout}", timeoutStr);
+            String loginBody = applyTimeoutPlaceholders(
+                    cfg("messages.login_body", "Welcome back! Please enter your password to join the server."),
+                    timeoutStr
+            );
             String loginBtnLabel = cfg("messages.loginbutton_label", "Login");
             int loginBtnWidth = plugin.getConfig().getInt("messages.loginbutton_width", 200);
 
             return Dialog.create(builder -> builder.empty()
                     .base(DialogBase.builder(mm.deserialize(loginTitle))
                             .canCloseWithEscape(false)
-                            .afterAction(DialogBase.DialogAfterAction.WAIT_FOR_RESPONSE)
+                            .afterAction(DialogBase.DialogAfterAction.CLOSE)
                             .body(buildBodies(loginBody, errorMessage, timeoutStr))
                             .inputs(List.of(DialogInput.text("password", mm.deserialize(passLabel).colorIfAbsent(NamedTextColor.GRAY))
                                     .maxLength(64).width(200).build()))
@@ -128,8 +134,10 @@ public class AuthManager implements Listener {
         }
 
         String regTitle = cfg("messages.register_title", "<bold><gradient:#06d6a0:#118ab2>Registration</gradient></bold>");
-        String regBody = cfg("messages.register_body", "Welcome! Create a strong password to protect your account.")
-                .replace("{timeout}", timeoutStr);
+        String regBody = applyTimeoutPlaceholders(
+                cfg("messages.register_body", "Welcome! Create a strong password to protect your account."),
+                timeoutStr
+        );
         String confirmPassLabel = cfg("messages.confirmpass_label", "Confirm Password");
         String regBtnLabel = cfg("messages.registerbutton_label", "Register");
         int regBtnWidth = plugin.getConfig().getInt("messages.registerbutton_width", 200);
@@ -137,7 +145,7 @@ public class AuthManager implements Listener {
         return Dialog.create(builder -> builder.empty()
                 .base(DialogBase.builder(mm.deserialize(regTitle))
                         .canCloseWithEscape(false)
-                        .afterAction(DialogBase.DialogAfterAction.WAIT_FOR_RESPONSE)
+                        .afterAction(DialogBase.DialogAfterAction.CLOSE)
                         .body(buildBodies(regBody, errorMessage, timeoutStr))
                         .inputs(List.of(
                                 DialogInput.text("password", mm.deserialize(passLabel).colorIfAbsent(NamedTextColor.GRAY)).maxLength(64).width(200).build(),
@@ -152,9 +160,9 @@ public class AuthManager implements Listener {
     private List<DialogBody> buildBodies(String bodyText, String errorMessage, String timeoutStr) {
         List<DialogBody> bodies = new ArrayList<>();
         bodies.add(DialogBody.plainMessage(mm.deserialize(bodyText)));
-        String timerLine = plugin.getConfig().getString("messages.timer_line", "");
+        String timerLine = plugin.getConfig().getString("messages.timer_line", "<gray>Time remaining: <yellow>{timeout}s</yellow>");
         if (timerLine != null && !timerLine.isEmpty()) {
-            bodies.add(DialogBody.plainMessage(mm.deserialize(timerLine.replace("{timeout}", timeoutStr))));
+            bodies.add(DialogBody.plainMessage(mm.deserialize(applyTimeoutPlaceholders(timerLine, timeoutStr))));
         }
         if (errorMessage != null && !errorMessage.isEmpty()) {
             bodies.add(DialogBody.plainMessage(mm.deserialize(errorMessage)));
@@ -264,7 +272,9 @@ public class AuthManager implements Listener {
             return;
         }
 
-        audience.closeDialog();
+        if (result == AuthResult.SUCCESS || result == AuthResult.TIMEOUT) {
+            audience.closeDialog();
+        }
 
         switch (result) {
             case SUCCESS -> failedAttempts.invalidate(ip);
@@ -273,6 +283,24 @@ public class AuthManager implements Listener {
             case DB_ERROR -> connection.disconnect(mm.deserialize(cfg("messages.database_error", "<red>Internal database error. Please try again later.")));
             case DISCONNECTED -> {}
         }
+    }
+
+    private void handleValidationError(PendingSession session, String baseErrorMessage) {
+        if (session.isRegister && plugin.getConfig().getBoolean("security.ban_on_register_fail", true)) {
+            int remaining = handleFailedAttempt(session.ip, session.domain);
+            if (remaining == 0) {
+                session.terminalFuture.complete(AuthResult.IP_BANNED);
+                return;
+            }
+            if (remaining > 0) {
+                String attemptsLine = cfg("messages.register_attempts_left", "<gray>Attempts left: <yellow>{attempts}</yellow>");
+                if (!attemptsLine.isEmpty()) {
+                    retryWithError(session, baseErrorMessage + "\n" + attemptsLine.replace("{attempts}", String.valueOf(remaining)));
+                    return;
+                }
+            }
+        }
+        retryWithError(session, baseErrorMessage);
     }
 
     private void retryWithError(PendingSession session, String errorMessage) {
@@ -305,17 +333,17 @@ public class AuthManager implements Listener {
 
         DialogResponseView view = event.getDialogResponseView();
         if (view == null) {
-            retryWithError(session, cfg("messages.missing_password", "<red>You didn't fill in all password fields."));
+            handleValidationError(session, cfg("messages.missing_password", "<red>You didn't fill in all password fields."));
             return;
         }
 
         String password = view.getText("password");
         if (password == null || password.isEmpty()) {
-            retryWithError(session, cfg("messages.missing_password", "<red>You didn't fill in all password fields."));
+            handleValidationError(session, cfg("messages.missing_password", "<red>You didn't fill in all password fields."));
             return;
         }
         if (password.length() > 64 || password.getBytes(StandardCharsets.UTF_8).length > BCRYPT_MAX_BYTES) {
-            retryWithError(session, cfg("messages.password_too_long", "<red>Password is too long! Maximum length is 72 bytes."));
+            handleValidationError(session, cfg("messages.password_too_long", "<red>Password is too long! Maximum length is 72 bytes."));
             return;
         }
 
@@ -326,13 +354,13 @@ public class AuthManager implements Listener {
             if (password.length() < minLength) {
                 String shortMsg = cfg("messages.password_too_short", "<red>Password is too short! Minimum length: <yellow>{min}</yellow> characters.")
                         .replace("{min}", String.valueOf(minLength));
-                retryWithError(session, shortMsg);
+                handleValidationError(session, shortMsg);
                 return;
             }
 
             String passwordConfirm = view.getText("password_confirm");
             if (passwordConfirm == null || !password.equals(passwordConfirm)) {
-                retryWithError(session, cfg("messages.mismatch_password", "<red>Passwords do not match! Please try again."));
+                handleValidationError(session, cfg("messages.mismatch_password", "<red>Passwords do not match! Please try again."));
                 return;
             }
 
