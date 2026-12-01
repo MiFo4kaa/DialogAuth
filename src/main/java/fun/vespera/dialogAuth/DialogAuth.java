@@ -7,8 +7,12 @@ import fun.vespera.dialogAuth.command.AuthCommand;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import org.bukkit.Bukkit;
 import org.bukkit.command.PluginCommand;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
 
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -62,6 +66,7 @@ public final class DialogAuth extends JavaPlugin {
         Bukkit.getConsoleSender().sendMessage(mm.deserialize(""));
 
         saveDefaultConfig();
+        syncConfigDefaults();
 
         // API token generating for config.yml
         String currentToken = getConfig().getString("api.token", "");
@@ -166,6 +171,7 @@ public final class DialogAuth extends JavaPlugin {
 
     public void reloadPlugin() {
         reloadConfig();
+        syncConfigDefaults();
         if (api != null) {
             api.setToken(getConfig().getString("api.token", ""));
         }
@@ -174,6 +180,29 @@ public final class DialogAuth extends JavaPlugin {
         }
         if (authCommand != null) {
             authCommand.rebuildDialogs();
+        }
+    }
+
+    // add new default keys to existing config.yml without overwriting user values
+    private void syncConfigDefaults() {
+        try (InputStream defStream = getResource("config.yml")) {
+            if (defStream == null) return;
+            YamlConfiguration defConfig = YamlConfiguration.loadConfiguration(
+                    new InputStreamReader(defStream, StandardCharsets.UTF_8)
+            );
+            boolean updated = false;
+            for (String key : defConfig.getKeys(true)) {
+                if (!defConfig.isConfigurationSection(key) && !getConfig().contains(key)) {
+                    getConfig().set(key, defConfig.get(key));
+                    updated = true;
+                }
+            }
+            if (updated) {
+                saveConfig();
+                getLogger().info("Updated config.yml with new default keys.");
+            }
+        } catch (Exception e) {
+            getLogger().log(Level.WARNING, "Failed to sync default config keys", e);
         }
     }
 
