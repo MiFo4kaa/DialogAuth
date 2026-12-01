@@ -51,6 +51,9 @@ security:
   # Maximum number of failed attempts before IP ban
   max_attempts: 3
 
+  # Also count invalid registration attempts (mismatch, too short/long, empty) toward max_attempts
+  ban_on_register_fail: true
+
   # Duration of temporary IP ban (in minutes)
   ban_minutes: 15
 
@@ -65,6 +68,10 @@ messages:
 
   register_title: "<bold><gradient:#06d6a0:#118ab2>Registration</gradient></bold>"
   register_body: "Welcome! Create a strong password to protect your account."
+
+  # Placeholders {timeout} or {time} can be used in login_body, register_body, and timer_line.
+  # Timer line shown in login and registration dialogs (set to "" to hide)
+  timer_line: "<gray>Time remaining: <yellow>{timeout}s</yellow>"
 
   # Labels and buttons for Dialog Windows
   pass_label: "Password"
@@ -85,16 +92,35 @@ messages:
   changepass_old_label: "Current Password"
   changepass_new_label: "New Password"
 
+  # License link/unlink dialog (used with DialogAuthVelocity)
+  license_link_title: "<bold><gradient:#06d6a0:#118ab2>Link License</gradient></bold>"
+  license_link_body: "Enter your current password to enable premium auto-login.\n<yellow>Warning: only link if you actually own this licensed Minecraft account!</yellow>"
+  license_unlink_title: "<bold><gradient:#fca311:#e5e5e5>Unlink License</gradient></bold>"
+  license_unlink_body: "Enter your current password to disable premium auto-login and return to password login."
+  license_password_label: "Current Password"
+  license_link_button_label: "Link License"
+  license_link_button_width: 150
+  license_unlink_button_label: "Unlink License"
+  license_unlink_button_width: 150
+  license_cancel_button_label: "Cancel"
+  license_cancel_button_width: 100
+  license_unlinked: "<green>License successfully unlinked! <yellow>Reconnect to log in with your password."
+
   # Error & Status messages
   timeout: "<red>Authentication timed out! Please reconnect and try again faster."
   ip_banned: "<red>Your IP is temporarily banned due to too many failed login attempts. Try again later."
   missing_password: "<red>You didn't fill in all password fields. Operation cancelled."
   mismatch_password: "<red>Passwords do not match! Please try again."
   wrong_password: "<red>Incorrect password!"
+  wrong_password_attempts: "<red>Incorrect password! Attempts left: <yellow>{attempts}</yellow>"
+  register_attempts_left: "<gray>Attempts left: <yellow>{attempts}</yellow>"
   password_too_short: "<red>Password is too short! Minimum length: <yellow>{min}</yellow> characters."
+  password_too_long: "<red>Password is too long! Maximum length is 72 bytes."
+  database_error: "<red>Internal database error. Please try again later."
   password_changed: "<green>Your password has been successfully updated!"
   player_not_found: "<red>Player not found in the database."
   no_permission: "<red>You don't have permission to use this command."
+  only_players: "<red>Only players can use this command."
   config_reloaded: "<green>Plugin configuration reloaded successfully!"
 
   # Command Usages & Admin Actions
